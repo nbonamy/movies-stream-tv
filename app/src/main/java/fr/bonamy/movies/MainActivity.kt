@@ -130,6 +130,8 @@ class MainActivity : ComponentActivity() {
     private lateinit var playerStatus: TextView
     private lateinit var playerTopBar: ViewGroup
     private lateinit var playerTitle: TextView
+    private lateinit var saveButton: Button
+    private var resolvedStream: ResolvedPlayback? = null
     private lateinit var sourceButton: Button
     private lateinit var subtitlesButton: Button
     private lateinit var qualityButton: Button
@@ -359,6 +361,8 @@ class MainActivity : ComponentActivity() {
         subtitlesButton = playerActionButton("SUBTITLES", controls) { showSubtitleOptions() }
         qualityButton = playerActionButton("QUALITY", controls) { showQualityOptions() }
         sourceButton = playerActionButton("SOURCE", controls) { showSourceOptions() }
+        saveButton = playerActionButton("SAVE", controls, ::findSaveDestinations).apply { isEnabled = false }
+        controls.addView(saveButton)
         controls.addView(subtitlesButton)
         controls.addView(qualityButton)
         controls.addView(sourceButton)
@@ -931,6 +935,7 @@ class MainActivity : ComponentActivity() {
         subtitle: SubtitleSelection? = currentSubtitleSelection()) {
         releasePlayer()
         playbackFailed = false
+        resolvedStream = stream
         selectedSubtitle = subtitle
         subtitleToRestore = subtitle
         subtitleContext = stream.subtitleContext
@@ -951,6 +956,7 @@ class MainActivity : ComponentActivity() {
                 if (state == Player.STATE_READY) {
                     endHandled = false
                     playbackReady = true
+                    saveButton.isEnabled = true
                     playbackFailed = false
                     playerStatus.visibility = View.GONE
                     subtitleToRestore?.let { choice ->
@@ -989,6 +995,7 @@ class MainActivity : ComponentActivity() {
             override fun onPlayerError(error: PlaybackException) {
                 if (player !== exoPlayer) return
                 playbackFailed = true
+                saveButton.isEnabled = false
                 playerStatus.text = "Playback stopped\n${error.errorCodeName}"
                 playerStatus.visibility = View.VISIBLE
             }
@@ -1399,6 +1406,110 @@ class MainActivity : ComponentActivity() {
         showOptionsDialog(dialog)
     }
 
+    private fun findSaveDestinations() {
+        val currentPlayer = player ?: return
+        val stream = resolvedStream ?: return
+        if (!playbackReady || currentPlayer.playerError != null) return
+        val title = playerTitle.text.toString()
+        val receiver = MovieReceiver(this)
+        val searching = DialogUtils.getDialogBuilder(this, "Save to…")
+            .setMessage("Looking for receivers on your network…").create()
+        showOptionsDialog(searching)
+        val discovery = lifecycleScope.launch {
+            val found = linkedMapOf<String, android.net.nsd.NsdServiceInfo>()
+            try {
+                kotlinx.coroutines.withTimeoutOrNull(2_500) {
+                    receiver.discover().collect { (service, available) ->
+                        if (available) found[service.serviceName] = service else found.remove(service.serviceName)
+                    }
+                }
+                if (optionsDialog !== searching || !searching.isShowing || player !== currentPlayer) return@launch
+                searching.dismiss()
+                val destinations = found.values.toList()
+                val picker = DialogUtils.getDialogBuilder(this@MainActivity, "Save to…")
+                if (destinations.isEmpty()) {
+                    picker.setTitle("No receivers found")
+                        .setPositiveButton("Search again") { _, _ -> findSaveDestinations() }
+                } else {
+                    picker.setItems(destinations.map { it.serviceName }.toTypedArray()) { _, index ->
+                        if (player === currentPlayer && resolvedStream === stream)
+                            sendSaveJob(receiver, destinations[index], currentPlayer, stream, title)
+                    }
+                }
+                showOptionsDialog(picker.create())
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                searching.dismiss()
+                Toast.makeText(this@MainActivity, "Could not discover receivers", Toast.LENGTH_LONG).show()
+            }
+        }
+        searching.setOnDismissListener {
+            discovery.cancel()
+            if (optionsDialog === searching) {
+                optionsDialog = null
+                playerView.controllerShowTimeoutMs = 5_000
+            }
+        }
+    }
+
+    private fun sendSaveJob(receiver: MovieReceiver, service: android.net.nsd.NsdServiceInfo,
+        currentPlayer: ExoPlayer, stream: ResolvedPlayback, title: String) {
+        val tracks = currentPlayer.currentTracks.groups
+        val video = currentPlayer.videoFormat
+        val textTracks = tracks.filter { it.type == C.TRACK_TYPE_TEXT }
+            .flatMap { group -> (0 until group.length).map { group to it } }
+        val selected = textTracks.firstOrNull { (group, index) -> group.isTrackSelected(index) }
+        val format = selected?.let { (group, index) -> group.getTrackFormat(index) }
+        val configurations = currentPlayer.currentMediaItem?.localConfiguration?.subtitleConfigurations.orEmpty()
+        val external = format?.let { track ->
+            configurations.firstOrNull { it.id != null && it.id == track.id }
+                ?: configurations.singleOrNull { it.label != null && it.label == track.label }
+        }
+        val embeddedIndex = if (selected != null && external == null) {
+            val externalLabels = configurations.mapNotNull { it.label }.toSet()
+            textTracks.filter { (group, index) -> group.getTrackFormat(index).label !in externalLabels }
+                .indexOf(selected).takeIf { it >= 0 }
+        } else null
+        lifecycleScope.launch {
+            try {
+                val destination = kotlinx.coroutines.withTimeoutOrNull(5_000) { receiver.resolve(service) }
+                    ?: error("Receiver took too long to respond")
+                val connection = MovieReceiver.Connection(destination)
+                val jobId = withContext(Dispatchers.IO) {
+                    val subtitle = when {
+                        external?.uri?.scheme == "file" -> {
+                            val file = File(requireNotNull(external.uri.path))
+                            org.json.JSONObject().put("text", file.readText()).put("format", file.extension)
+                        }
+                        external != null -> org.json.JSONObject().put("url", external.uri.toString())
+                        embeddedIndex != null -> org.json.JSONObject().put("index", embeddedIndex)
+                        else -> null
+                    }
+                    subtitle?.put("language", subtitleLanguageCode(format?.language))
+                    connection.submit(org.json.JSONObject().put("title", title)
+                        .put("url", stream.streamUrl).put("headers", org.json.JSONObject(stream.requestHeaders))
+                        .put("height", video?.height ?: 0).put("subtitle", subtitle))
+                }
+                Toast.makeText(this@MainActivity, "Saving to ${service.serviceName}…", Toast.LENGTH_SHORT).show()
+                while (true) {
+                    delay(3_000)
+                    val status = withContext(Dispatchers.IO) { connection.status(jobId) }
+                    if (status == "saving") continue
+                    check(status == "complete") { "The receiver could not save this stream" }
+                    Toast.makeText(this@MainActivity, "Saved to ${service.serviceName}", Toast.LENGTH_LONG).show()
+                    break
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                val message = if (error is IllegalStateException || error is IllegalArgumentException)
+                    error.message ?: "Check the receiver" else "Check the receiver and network"
+                Toast.makeText(this@MainActivity, "Save unavailable. $message", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
     private fun showOptionsDialog(dialog: Dialog) {
         optionsDialog = dialog
         playerView.controllerShowTimeoutMs = 0
@@ -1443,6 +1554,8 @@ class MainActivity : ComponentActivity() {
         progressJob?.cancel()
         nextEpisodePrompt.stop()
         playbackReady = false
+        resolvedStream = null
+        saveButton.isEnabled = false
         subtitleJob?.cancel()
         subtitleSearch = null
         subtitleContext = null
@@ -1603,7 +1716,7 @@ class MainActivity : ComponentActivity() {
                     KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_DPAD_CENTER)) {
                 playerView.showController()
             }
-            val buttons = listOf(subtitlesButton, qualityButton, sourceButton)
+            val buttons = listOf(saveButton, subtitlesButton, qualityButton, sourceButton).filter { it.isEnabled }
             val focused = buttons.indexOfFirst { it.hasFocus() }
             if (focused >= 0 && (event.keyCode == KeyEvent.KEYCODE_DPAD_LEFT ||
                     event.keyCode == KeyEvent.KEYCODE_DPAD_RIGHT)) {
@@ -1619,7 +1732,7 @@ class MainActivity : ComponentActivity() {
             if (event.keyCode == KeyEvent.KEYCODE_DPAD_UP) {
                 playerView.showController()
                 playerTopBar.visibility = View.VISIBLE
-                subtitlesButton.requestFocus()
+                buttons.firstOrNull()?.requestFocus()
                 return true
             }
             if (event.keyCode == KeyEvent.KEYCODE_DPAD_DOWN &&
@@ -1633,7 +1746,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
         if (playerLayer.visibility == View.VISIBLE && event.repeatCount == 0 &&
-            !sourceButton.hasFocus() && !subtitlesButton.hasFocus() && !qualityButton.hasFocus() &&
+            !sourceButton.hasFocus() && !subtitlesButton.hasFocus() && !qualityButton.hasFocus() && !saveButton.hasFocus() &&
             (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER ||
                 keyCode == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)) {
             player?.let { if (it.isPlaying) it.pause() else it.play() }

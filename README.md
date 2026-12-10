@@ -86,6 +86,8 @@ The [multi-site architecture](docs/multi-site-design.md) describes the shared
 interfaces; [Kopoti](docs/kopoti.md) and [123Movies](docs/123movies.md) and [Cinejoy](docs/cinejoy.md) document
 individual integrations.
 
+To save a playing stream as an MKV with subtitles, run [Movies Receiver](tools/movie-receiver/README.md) on a computer on the same network and choose **Save** in the TV player.
+
 ## License
 
 Copyright 2026 Nicolas Bonamy.
