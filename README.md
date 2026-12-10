@@ -49,6 +49,10 @@ player. Playback progress and subtitle choices survive app restarts and updates.
 
 See the [remote and playback guide](docs/user-guide.md) for details.
 
+## Save a movie
+
+Start [Movies Receiver](tools/movie-receiver/README.md) on a computer on the same network. In the TV player, choose **Save** and select your computer. The receiver saves one MKV with the selected subtitles to your Downloads folder by default.
+
 ## Build and install
 
 Requires **Android TV 8.0 or later**. Building requires **JDK 17**, **Android SDK 36**
@@ -85,8 +89,6 @@ Read [AGENTS.md](AGENTS.md) before changing the app or adding a site.
 The [multi-site architecture](docs/multi-site-design.md) describes the shared
 interfaces; [Kopoti](docs/kopoti.md) and [123Movies](docs/123movies.md) and [Cinejoy](docs/cinejoy.md) document
 individual integrations.
-
-To save a playing stream as an MKV with subtitles, run [Movies Receiver](tools/movie-receiver/README.md) on a computer on the same network and choose **Save** in the TV player.
 
 ## License
 
